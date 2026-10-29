@@ -83,6 +83,11 @@
 #define KEYWORDS_KEY                "Keywords"
 #define STARTUP_WM_CLASS_KEY        "StartupWMClass"
 
+/* The XDG terminal-intent-spec:
+ * https://specifications.freedesktop.org/terminal-intent/latest/
+ */
+#define INTENT_FDO_TERMINAL1        "org.freedesktop.Terminal1"
+
 enum {
   PROP_0,
   PROP_FILENAME
@@ -137,6 +142,12 @@ typedef enum {
   UPDATE_MIME_SET_LAST_USED = 1 << 4,
 } G_GNUC_FLAG_ENUM UpdateMimeFlags;
 
+typedef enum
+{
+  UPDATE_INTENT_SET_DEFAULT = 1 << 0,
+  UPDATE_INTENT_REMOVE = 1 << 1,
+} G_GNUC_FLAG_ENUM UpdateIntentFlags;
+
 G_DEFINE_TYPE_WITH_CODE (GDesktopAppInfo, g_desktop_app_info, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (G_TYPE_APP_INFO, g_desktop_app_info_iface_init))
 
@@ -154,7 +165,6 @@ typedef struct
   GHashTable                 *mime_tweaks;
   GHashTable                 *intent_tweaks;  /* (owned) (nullable) (element-type utf8 UnindexedIntentTweaks); maps intent interface name to UnindexedIntentTweaks instance; NULL before intents are read */
   GHashTable                 *memory_index;
-  GHashTable                 *memory_implementations;
 } DesktopFileDir;
 
 static GPtrArray      *desktop_file_dirs = NULL;
@@ -1381,7 +1391,6 @@ desktop_file_dir_unindexed_setup_search (DesktopFileDir *dir)
   gpointer app, path;
 
   dir->memory_index = memory_index_new ();
-  dir->memory_implementations = memory_index_new ();
 
   /* Nothing to search? */
   if (dir->app_names == NULL)
@@ -1401,7 +1410,6 @@ desktop_file_dir_unindexed_setup_search (DesktopFileDir *dir)
           !g_key_file_get_boolean (key_file, "Desktop Entry", "Hidden", NULL))
         {
           /* Index the interesting keys... */
-          gchar **implements;
           gsize i;
 
           for (i = 0; i < G_N_ELEMENTS (desktop_key_match_category); i++)
@@ -1439,15 +1447,6 @@ desktop_file_dir_unindexed_setup_search (DesktopFileDir *dir)
 
               g_free (raw);
             }
-
-          /* Make note of the Implements= line */
-          implements = g_key_file_get_string_list (key_file,
-                                                   "Desktop Entry",
-                                                   G_KEY_FILE_DESKTOP_KEY_IMPLEMENTS,
-                                                   NULL, NULL);
-          for (i = 0; implements && implements[i]; i++)
-            memory_index_add_token (dir->memory_implementations, implements[i], i, 0, app);
-          g_strfreev (implements);
         }
 
       g_key_file_free (key_file);
@@ -1565,20 +1564,6 @@ desktop_file_dir_unindexed_mime_lookup_default (DesktopFileDir *dir,
       if (!array_contains (results, app_name))
         g_ptr_array_add (results, app_name);
     }
-}
-
-static void
-desktop_file_dir_unindexed_get_implementations (DesktopFileDir  *dir,
-                                                GList          **results,
-                                                const gchar     *interface)
-{
-  MemoryIndexEntry *mie;
-
-  if (!dir->memory_index)
-    desktop_file_dir_unindexed_setup_search (dir);
-
-  for (mie = g_hash_table_lookup (dir->memory_implementations, interface); mie; mie = mie->next)
-    *results = g_list_prepend (*results, g_strdup (mie->app_name));
 }
 
 static void
@@ -1715,11 +1700,6 @@ desktop_file_dir_reset (DesktopFileDir *dir)
       dir->mime_tweaks = NULL;
     }
 
-  if (dir->memory_implementations)
-    {
-      g_hash_table_unref (dir->memory_implementations);
-      dir->memory_implementations = NULL;
-    }
   g_clear_pointer (&dir->intent_tweaks, g_hash_table_unref);
 
   dir->is_setup = FALSE;
@@ -1896,14 +1876,6 @@ desktop_file_dir_search (DesktopFileDir *dir,
                          const gchar    *search_token)
 {
   desktop_file_dir_unindexed_search (dir, search_token);
-}
-
-static void
-desktop_file_dir_get_implementations (DesktopFileDir  *dir,
-                                      GList          **results,
-                                      const gchar     *interface)
-{
-  desktop_file_dir_unindexed_get_implementations (dir, results, interface);
 }
 
 /* Lock/unlock and global setup API {{{2 */
@@ -3787,6 +3759,160 @@ launch_uris_with_dbus_signal_cb (GObject      *object,
   launch_uris_with_dbus_data_free (data);
 }
 
+static GDesktopAppInfo *
+g_desktop_app_info_get_default_terminal_launcher (GDesktopAppInfo *info)
+{
+  GDesktopAppInfo *terminal_info;
+
+  if (!info->terminal)
+    return NULL;
+
+  terminal_info =
+    (GDesktopAppInfo *) g_desktop_app_info_get_default_for_intent (INTENT_FDO_TERMINAL1,
+                                                                   NULL);
+
+  if (terminal_info == NULL || terminal_info->app_id == NULL)
+    {
+      g_clear_object (&terminal_info);
+      return NULL;
+    }
+
+  return g_steal_pointer (&terminal_info);
+}
+
+static gboolean
+prepare_launch_uris_with_terminal1 (GDesktopAppInfo    *terminal_info,
+                                    GDesktopAppInfo    *info,
+                                    GList              *uris,
+                                    GAppLaunchContext  *launch_context,
+                                    GVariant          **call_data_out,
+                                    char              **startup_id_out,
+                                    GError            **error)
+{
+  GList *remaining_uris;
+  GVariantBuilder builder;
+
+  g_variant_builder_init_static (&builder, G_VARIANT_TYPE_TUPLE);
+
+  g_variant_builder_open (&builder, G_VARIANT_TYPE_ARRAY);
+
+  /* invocations */
+  remaining_uris = uris;
+  do
+    {
+      GVariantBuilder invocation;
+      GVariantBuilder exec;
+      char **argv;
+      int argc;
+
+      if (!expand_application_parameters (info,
+                                          info->exec,
+                                          &remaining_uris,
+                                          &argc,
+                                          &argv,
+                                          error))
+        {
+          g_variant_builder_clear (&builder);
+          return FALSE;
+        }
+
+      g_variant_builder_init_static (&invocation, G_VARIANT_TYPE_VARDICT);
+
+      g_variant_builder_init_static (&exec, G_VARIANT_TYPE_BYTESTRING_ARRAY);
+      for (int i = 0; i < argc; i++)
+        g_variant_builder_add_value (&exec, g_variant_new_bytestring (argv[i]));
+      g_variant_builder_add (&invocation, "{sv}",
+                             "exec", g_variant_builder_end (&exec));
+
+      if (info->path)
+        g_variant_builder_add (&invocation, "{sv}",
+                               "working_directory",
+                               g_variant_new_bytestring (info->path));
+
+      g_variant_builder_add_value (&builder, g_variant_builder_end (&invocation));
+
+      g_clear_pointer (&argv, g_strfreev);
+    }
+  while (remaining_uris != NULL);
+
+  g_variant_builder_close (&builder);
+
+  /* desktop file path (desktop_entry)
+   *
+   * App info could have been created without a desktop file, for example by
+   * g_app_info_create_from_commandline(), so `info->filename` can be NULL.
+   */
+  g_variant_builder_add_value (&builder, g_variant_new_bytestring (info->filename ? info->filename : ""));
+
+  /* options */
+  g_variant_builder_open (&builder, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_close (&builder);
+
+  /* platform data */
+  {
+    GVariant *platform_data;
+
+    platform_data = g_desktop_app_info_make_platform_data (terminal_info,
+                                                           uris,
+                                                           launch_context);
+
+    if (startup_id_out)
+      {
+        GVariantDict dict;
+
+        g_variant_dict_init (&dict, platform_data);
+        g_variant_dict_lookup (&dict, "desktop-startup-id", "s", startup_id_out);
+        g_variant_dict_clear (&dict);
+      }
+
+    g_variant_builder_add_value (&builder, platform_data);
+  }
+
+  *call_data_out = g_variant_builder_end (&builder);
+
+  return TRUE;
+}
+
+static void
+launch_uris_with_terminal1 (GDesktopAppInfo     *terminal_info,
+                            GDesktopAppInfo     *info,
+                            GDBusConnection     *session_bus,
+                            GVariant            *call_data,
+                            char                *startup_id,
+                            GAppLaunchContext   *launch_context,
+                            GCancellable        *cancellable,
+                            GAsyncReadyCallback  callback,
+                            void                *user_data)
+{
+  LaunchUrisWithDBusData *data;
+  char *object_path;
+
+  if (launch_context)
+    emit_launch_started (launch_context, terminal_info, startup_id);
+
+  data = g_new0 (LaunchUrisWithDBusData, 1);
+  data->info = g_object_ref (info);
+  data->callback = callback;
+  data->user_data = user_data;
+  data->launch_context = launch_context ? g_object_ref (launch_context) : NULL;
+  data->startup_id = g_steal_pointer (&startup_id);
+
+  object_path = object_path_from_appid (terminal_info->app_id);
+  g_dbus_connection_call (session_bus,
+                          terminal_info->app_id,
+                          object_path,
+                          INTENT_FDO_TERMINAL1,
+                          "LaunchCommand",
+                          g_steal_pointer (&call_data),
+                          NULL,
+                          G_DBUS_CALL_FLAGS_NONE,
+                          -1,
+                          cancellable,
+                          launch_uris_with_dbus_signal_cb,
+                          g_steal_pointer (&data));
+  g_free (object_path);
+}
+
 static void
 launch_uris_with_dbus (GDesktopAppInfo    *info,
                        GDBusConnection    *session_bus,
@@ -3839,19 +3965,19 @@ launch_uris_with_dbus (GDesktopAppInfo    *info,
   g_variant_dict_clear (&dict);
 }
 
-static gboolean
-g_desktop_app_info_launch_uris_with_dbus (GDesktopAppInfo    *info,
-                                          GDBusConnection    *session_bus,
-                                          GList              *uris,
-                                          GAppLaunchContext  *launch_context,
-                                          GCancellable       *cancellable,
-                                          GAsyncReadyCallback callback,
-                                          gpointer            user_data)
+static void
+g_desktop_app_info_launch_uris_with_dbus (GDesktopAppInfo     *info,
+                                          GDBusConnection     *session_bus,
+                                          GList               *uris,
+                                          GAppLaunchContext   *launch_context,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          void                *user_data)
 {
   GList *ruris = uris;
   char *app_id = NULL;
 
-  g_return_val_if_fail (info != NULL, FALSE);
+  g_return_if_fail (info != NULL);
 
 #ifdef G_OS_UNIX
   app_id = g_desktop_app_info_get_string (info, "X-Flatpak");
@@ -3883,8 +4009,6 @@ g_desktop_app_info_launch_uris_with_dbus (GDesktopAppInfo    *info,
 
   if (ruris != uris)
     g_list_free_full (ruris, g_free);
-
-  return TRUE;
 }
 
 static gboolean
@@ -3903,24 +4027,67 @@ g_desktop_app_info_launch_uris_internal (GAppInfo                   *appinfo,
 {
   GDesktopAppInfo *info = G_DESKTOP_APP_INFO (appinfo);
   GDBusConnection *session_bus;
+  GDesktopAppInfo *terminal_info;
   gboolean success = TRUE;
 
   session_bus = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, NULL);
 
-  if (session_bus && info->app_id)
-    /* This is non-blocking API. Similar to launching via fork()/exec()
-     * we don't wait around to see if the program crashed during startup.
-     * This is what startup-notification's job is...
-     */
-    g_desktop_app_info_launch_uris_with_dbus (info, session_bus, uris, launch_context,
-                                              NULL, NULL, NULL);
+  terminal_info = g_desktop_app_info_get_default_terminal_launcher (info);
+
+  if (session_bus && terminal_info)
+    {
+      GVariant *call_data = NULL;
+      char *startup_id = NULL;
+
+      success = prepare_launch_uris_with_terminal1 (terminal_info,
+                                                    info,
+                                                    uris,
+                                                    launch_context,
+                                                    &call_data,
+                                                    &startup_id,
+                                                    error);
+      if (success)
+        {
+          launch_uris_with_terminal1 (terminal_info,
+                                      info,
+                                      session_bus,
+                                      g_steal_pointer (&call_data),
+                                      g_steal_pointer (&startup_id),
+                                      launch_context,
+                                      NULL, NULL, NULL);
+        }
+    }
+  else if (session_bus && info->app_id)
+    {
+      /* This is non-blocking API. Similar to launching via fork()/exec()
+       * we don't wait around to see if the program crashed during startup.
+       * This is what startup-notification's job is...
+       */
+      g_desktop_app_info_launch_uris_with_dbus (info,
+                                                session_bus,
+                                                uris,
+                                                launch_context,
+                                                NULL, NULL, NULL);
+    }
   else
-    success = g_desktop_app_info_launch_uris_with_spawn (info, session_bus, info->exec, uris, launch_context,
-                                                         spawn_flags, user_setup, user_setup_data,
-                                                         pid_callback, pid_callback_data,
-                                                         stdin_fd, stdout_fd, stderr_fd, error);
+    {
+      success = g_desktop_app_info_launch_uris_with_spawn (info,
+                                                           session_bus,
+                                                           info->exec,
+                                                           uris,
+                                                           launch_context,
+                                                           spawn_flags,
+                                                           user_setup,
+                                                           user_setup_data,
+                                                           pid_callback,
+                                                           pid_callback_data,
+                                                           stdin_fd, stdout_fd, stderr_fd,
+                                                           error);
+    }
 
   g_clear_object (&session_bus);
+
+  g_clear_object (&terminal_info);
 
   return success;
 }
@@ -4004,17 +4171,55 @@ launch_uris_bus_get_cb (GObject      *object,
   LaunchUrisData *data = g_task_get_task_data (task);
   GCancellable *cancellable = g_task_get_cancellable (task);
   GDBusConnection *session_bus;
+  GDesktopAppInfo *terminal_info;
+  GError *local_error = NULL;
 
   session_bus = g_bus_get_finish (result, NULL);
 
-  if (session_bus && info->app_id)
+  terminal_info = g_desktop_app_info_get_default_terminal_launcher (info);
+
+  if (session_bus && terminal_info)
+    {
+      gboolean success;
+      GVariant *call_data = NULL;
+      char *startup_id = NULL;
+
+      success = prepare_launch_uris_with_terminal1 (terminal_info,
+                                                    info,
+                                                    data->uris,
+                                                    data->context,
+                                                    &call_data,
+                                                    &startup_id,
+                                                    &local_error);
+      if (!success)
+        {
+          g_task_return_error (task, g_steal_pointer (&local_error));
+          g_object_unref (task);
+        }
+      else
+        {
+          launch_uris_with_terminal1 (terminal_info,
+                                      info,
+                                      session_bus,
+                                      g_steal_pointer (&call_data),
+                                      g_steal_pointer (&startup_id),
+                                      data->context,
+                                      cancellable,
+                                      launch_uris_with_dbus_cb,
+                                      g_steal_pointer (&task));
+        }
+    }
+  else if (session_bus && info->app_id)
     {
       /* FIXME: The g_document_portal_add_documents() function, which is called
        * from the g_desktop_app_info_launch_uris_with_dbus() function, still
        * uses blocking calls.
        */
-      g_desktop_app_info_launch_uris_with_dbus (info, session_bus,
-                                                data->uris, data->context,
+
+      g_desktop_app_info_launch_uris_with_dbus (info,
+                                                session_bus,
+                                                data->uris,
+                                                data->context,
                                                 cancellable,
                                                 launch_uris_with_dbus_cb,
                                                 g_steal_pointer (&task));
@@ -4030,6 +4235,7 @@ launch_uris_bus_get_cb (GObject      *object,
                                                        g_steal_pointer (&task));
     }
 
+  g_clear_object (&terminal_info);
   g_clear_object (&session_bus);
 }
 
@@ -4564,6 +4770,189 @@ update_mimeapps_list (const char  *desktop_id,
 }
 
 static gboolean
+update_intentapps_list (const char         *desktop_id,
+                        const char         *interface,
+                        const char         *scope,
+                        UpdateIntentFlags   flags,
+                        GError            **error)
+{
+  char *dirname, *old_filename, *filename, *scope_desktop_id;
+  GKeyFile *key_file;
+  gboolean load_succeeded, res;
+  size_t data_size;
+  char *data;
+  char **intents, **scopes, **old_intent_desktop_ids, **intent_desktop_ids;
+  size_t n_old_intent_desktop_ids, n_intent_desktop_ids;
+
+  dirname = ensure_dir (CONF_DIR, error);
+  if (dirname == NULL)
+    return FALSE;
+
+  filename = g_build_filename (dirname, "intentapps.list", NULL);
+
+  while (g_file_test (filename, G_FILE_TEST_IS_SYMLINK))
+    {
+      old_filename = filename;
+      filename = g_file_read_link (old_filename, error);
+      g_free (old_filename);
+
+      if (filename == NULL)
+        return FALSE;
+
+      if (!g_path_is_absolute (filename))
+        {
+          old_filename = filename;
+          filename = g_build_filename (dirname, old_filename, NULL);
+          g_free (old_filename);
+        }
+    }
+
+  g_free (dirname);
+
+  key_file = g_key_file_new ();
+  load_succeeded = g_key_file_load_from_file (key_file, filename, G_KEY_FILE_NONE, NULL);
+  if (!load_succeeded || !g_key_file_has_group (key_file, DEFAULT_APPLICATIONS_GROUP))
+    {
+      g_key_file_free (key_file);
+      key_file = g_key_file_new ();
+    }
+
+  if (interface != NULL &&
+      !g_key_file_has_key (key_file, DEFAULT_APPLICATIONS_GROUP, interface, NULL))
+    {
+      g_key_file_set_string (key_file, DEFAULT_APPLICATIONS_GROUP, interface, "");
+    }
+
+  if (interface != NULL &&
+      scope != NULL &&
+      !g_key_file_has_key (key_file, interface, scope, NULL))
+    {
+      g_key_file_set_string (key_file, interface, scope, "");
+    }
+
+  intents = g_key_file_get_keys (key_file, DEFAULT_APPLICATIONS_GROUP, NULL, NULL);
+
+  for (size_t i = 0; intents != NULL && intents[i] != NULL; i++)
+    {
+      scopes = g_key_file_get_keys (key_file, intents[i], NULL, NULL);
+
+      for (size_t j = 0; scopes != NULL && scopes[j] != NULL; j++)
+        {
+
+          scope_desktop_id = g_key_file_get_string (key_file,
+                                                    intents[i],
+                                                    scopes[j],
+                                                    NULL);
+
+          if (g_strcmp0 (scope_desktop_id, desktop_id) != 0 &&
+              interface != NULL &&
+              g_strcmp0 (intents[i], interface) == 0 &&
+              scope != NULL &&
+              g_strcmp0 (scopes[j], scope) == 0 &&
+              (flags & UPDATE_INTENT_SET_DEFAULT))
+            {
+              g_free (scope_desktop_id);
+              scope_desktop_id = g_strdup (desktop_id);
+            }
+
+          if (g_strcmp0 (scope_desktop_id, desktop_id) == 0 &&
+              (flags & UPDATE_INTENT_REMOVE))
+            {
+              g_free (scope_desktop_id);
+              scope_desktop_id = NULL;
+            }
+
+          if (scope_desktop_id == NULL)
+            g_key_file_remove_key (key_file,
+                                   intents[i],
+                                   scopes[j],
+                                   NULL);
+          else
+            {
+              g_key_file_set_string (key_file,
+                                     intents[i],
+                                     scopes[j],
+                                     scope_desktop_id);
+              g_free (scope_desktop_id);
+            }
+        }
+
+      g_strfreev (scopes);
+
+      /* Remove the intent group if there are no scopes left */
+      scopes = g_key_file_get_keys (key_file, intents[i], NULL, NULL);
+
+      if (scopes != NULL && *scopes == NULL)
+        g_key_file_remove_group (key_file, intents[i], NULL);
+
+      g_strfreev (scopes);
+
+      n_intent_desktop_ids = 0;
+
+      old_intent_desktop_ids = g_key_file_get_string_list (key_file,
+                                                           DEFAULT_APPLICATIONS_GROUP,
+                                                           intents[i],
+                                                           &n_old_intent_desktop_ids,
+                                                           NULL);
+
+      intent_desktop_ids = g_new (char *, 1 + n_old_intent_desktop_ids + 1);
+
+      if (interface != NULL &&
+          g_strcmp0 (intents[i], interface) == 0 &&
+          (flags & UPDATE_INTENT_SET_DEFAULT))
+        intent_desktop_ids[n_intent_desktop_ids++] = g_strdup (desktop_id);
+
+      for (size_t j = 0; j < n_old_intent_desktop_ids; j++)
+        if (g_strcmp0 (old_intent_desktop_ids[j], desktop_id) != 0 ||
+            ((flags & UPDATE_INTENT_SET_DEFAULT) &&
+             g_strcmp0 (intents[i], interface) != 0))
+          intent_desktop_ids[n_intent_desktop_ids++] = g_strdup (old_intent_desktop_ids[j]);
+
+      intent_desktop_ids[n_intent_desktop_ids] = NULL;
+
+      g_strfreev (old_intent_desktop_ids);
+
+      if (intent_desktop_ids[0] == NULL)
+        g_key_file_remove_key (key_file,
+                               DEFAULT_APPLICATIONS_GROUP,
+                               intents[i],
+                               NULL);
+      else
+        g_key_file_set_string_list (key_file,
+                                    DEFAULT_APPLICATIONS_GROUP,
+                                    intents[i],
+                                    (const char * const *) intent_desktop_ids,
+                                    n_intent_desktop_ids);
+      g_strfreev (intent_desktop_ids);
+    }
+
+  g_strfreev (intents);
+
+  data = g_key_file_to_data (key_file, &data_size, error);
+  g_key_file_free (key_file);
+
+  if (data_size > G_MAXSSIZE)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           _("Intent apps information is too long"));
+      g_free (filename);
+      g_free (data);
+      return FALSE;
+    }
+
+  res = g_file_set_contents_full (filename, data, (ssize_t) data_size,
+                                  G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_ONLY_EXISTING,
+                                  0600, error);
+
+  desktop_file_dirs_invalidate_user_config ();
+
+  g_free (filename);
+  g_free (data);
+
+  return res;
+}
+
+static gboolean
 g_desktop_app_info_set_as_last_used_for_type (GAppInfo    *appinfo,
                                               const char  *content_type,
                                               GError     **error)
@@ -4908,6 +5297,10 @@ g_desktop_app_info_delete (GAppInfo *appinfo)
           update_mimeapps_list (info->desktop_id, NULL,
                                 UPDATE_MIME_NONE,
                                 NULL);
+
+          update_intentapps_list (info->desktop_id, NULL, NULL,
+                                  UPDATE_INTENT_REMOVE,
+                                  NULL);
 
           g_free (info->filename);
           info->filename = NULL;
@@ -5289,6 +5682,46 @@ g_desktop_app_info_get_default_for_intent (const char *interface,
   return def;
 }
 
+/**
+ * g_desktop_app_info_set_as_default_for_intent:
+ * @info: an app info
+ * @interface: the intent interface to set the app as default for
+ * @scope: (nullable): an optional scope
+ * @error: return location for a `GError`
+ *
+ * Sets the application as the default handler for an intent interface, or for
+ * a scope of the intent interface.
+ *
+ * If @scope is provided, the default handler for that scope of the intent
+ * interface will be set. Additionally, the application will be added to the
+ * list of the default handlers for the intent interface.
+ *
+ * If @scope is not provided, the default handler for the intent interface will
+ * be set to the application.
+ *
+ * Returns: true on success; false otherwise
+ *
+ * Since: 2.92
+ */
+gboolean
+g_desktop_app_info_set_as_default_for_intent (GDesktopAppInfo  *info,
+                                              const char       *interface,
+                                              const char       *scope,
+                                              GError          **error)
+{
+  g_return_val_if_fail (G_IS_DESKTOP_APP_INFO (info), FALSE);
+  g_return_val_if_fail (g_dbus_is_interface_name (interface), FALSE);
+  g_return_val_if_fail (scope == NULL || *scope != '\0', FALSE);
+  g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+  if (!g_desktop_app_info_ensure_saved (info, error))
+    return FALSE;
+
+  return update_intentapps_list (info->desktop_id, interface, scope,
+                                 UPDATE_INTENT_SET_DEFAULT,
+                                 error);
+}
+
 GAppInfo *
 g_app_info_get_default_for_uri_scheme_impl (const char *uri_scheme)
 {
@@ -5431,33 +5864,18 @@ g_desktop_app_info_get_for_intent (const char *interface,
 GList *
 g_desktop_app_info_get_implementations (const gchar *interface)
 {
+  GAppInfo **infos;
+  size_t n_infos;
   GList *result = NULL;
-  GList **ptr;
-  guint i;
 
-  desktop_file_dirs_lock ();
+  infos = g_desktop_app_info_get_for_intent (interface, NULL, &n_infos);
 
-  for (i = 0; i < desktop_file_dirs->len; i++)
-    desktop_file_dir_get_implementations (g_ptr_array_index (desktop_file_dirs, i), &result, interface);
-
-  desktop_file_dirs_unlock ();
-
-  ptr = &result;
-  while (*ptr)
+  if (infos)
     {
-      gchar *name = (*ptr)->data;
-      GDesktopAppInfo *app;
-
-      app = g_desktop_app_info_new (name);
-      g_free (name);
-
-      if (app)
-        {
-          (*ptr)->data = app;
-          ptr = &(*ptr)->next;
-        }
-      else
-        *ptr = g_list_delete_link (*ptr, *ptr);
+      for (size_t i = 0; i < n_infos; i++)
+        result = g_list_prepend (result, infos[i]);
+      result = g_list_reverse (result);
+      g_free (infos);
     }
 
   return result;
