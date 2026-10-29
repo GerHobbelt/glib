@@ -62,6 +62,11 @@ GIO_AVAILABLE_IN_2_30
 const char *     g_desktop_app_info_get_categories    (GDesktopAppInfo *info);
 GIO_AVAILABLE_IN_2_30
 const char * const *g_desktop_app_info_get_keywords   (GDesktopAppInfo *info);
+GIO_AVAILABLE_IN_2_92
+const char * const *g_desktop_app_info_get_intents    (GDesktopAppInfo *info);
+GIO_AVAILABLE_IN_2_92
+gboolean         g_desktop_app_info_has_intent        (GDesktopAppInfo *info,
+                                                       const char      *intent);
 GIO_AVAILABLE_IN_2_30
 gboolean         g_desktop_app_info_get_nodisplay     (GDesktopAppInfo *info);
 GIO_AVAILABLE_IN_2_30
@@ -194,6 +199,13 @@ gchar *** g_desktop_app_info_search (const gchar *search_string);
 
 GIO_AVAILABLE_IN_2_42
 GList *g_desktop_app_info_get_implementations (const gchar *interface);
+GIO_AVAILABLE_IN_2_92
+GAppInfo **g_desktop_app_info_get_for_intent (const char *interface,
+                                              const char *scope,
+                                              size_t     *out_n_results);
+GIO_AVAILABLE_IN_2_92
+GAppInfo *g_desktop_app_info_get_default_for_intent (const char *interface,
+                                                     const char *scope);
 
 G_END_DECLS
 
